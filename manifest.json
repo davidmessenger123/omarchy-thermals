@@ -1,0 +1,40 @@
+{
+  "$schema": "https://raw.githubusercontent.com/omarchy/omarchy/main/schemas/plugin.json",
+  "schemaVersion": 1,
+  "id": "davidjm.thermals",
+  "name": "Thermals",
+  "version": "1.0.0",
+  "author": "David JM",
+  "license": "MIT",
+  "description": "Live view of GPU and CPU temperatures for the Omarchy bar, with a popup card showing utilizations and VRAM/RAM usage.",
+  "repository": "https://github.com/davidmessenger123/omarchy-thermals",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Thermals",
+    "description": "GPU and CPU temperature indicators (glyphs + live readouts) and a popup card with GPU utilization, CPU utilization, and VRAM/RAM usage. GPU values come from the DRM device stats in /sys/class/drm; CPU values from hwmon (k10temp/coretemp/zenpower). Click opens the card; middle-click re-reads now. One shared helper serves every monitor. Read-only and unprivileged — no elevation.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "hotTemp": "90"
+    },
+    "schema": [
+      {
+        "key": "hotTemp",
+        "type": "enum",
+        "label": "Hot temperature",
+        "options": ["75", "80", "85", "90", "95", "100", "105"],
+        "defaultValue": "90",
+        "description": "Turn the indicators red at/above this temperature (°C)."
+      }
+    ]
+  }
+}

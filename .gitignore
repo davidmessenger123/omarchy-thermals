@@ -1,0 +1,5 @@
+# runtime state written by the plugin at runtime
+state.json
+.state.json.*.tmp
+__pycache__/
+*.pyc
