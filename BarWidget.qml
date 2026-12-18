@@ -26,11 +26,12 @@ BarWidget {
   readonly property color foreground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  readonly property bool gpuPresent: !!(root.state && root.state.gpu) && root.state.gpu.present === true
+  readonly property bool gpuPresent: root.gpus.length > 0
   readonly property bool cpuPresent: !!(root.state && root.state.cpu) && root.state.cpu.present === true
   readonly property bool ramPresent: !!(root.state && root.state.ram) && root.state.ram.present === true
 
-  readonly property var gpu: root.state && root.state.gpu ? root.state.gpu : null
+  readonly property var gpus: Array.isArray(root.state.gpus) ? root.state.gpus : []
+  readonly property var gpu: root.gpus.length > 0 ? root.gpus[0] : null
   readonly property var cpu: root.state && root.state.cpu ? root.state.cpu : null
   readonly property var ram: root.state && root.state.ram ? root.state.ram : null
 
@@ -39,7 +40,9 @@ BarWidget {
   readonly property bool anyTemp: root.gpuTemperature >= 0 || root.cpuTemperature >= 0
   readonly property bool urgent: root.anyTemp && (
     (root.gpuTemperature >= 0 && root.gpuTemperature >= Number(root.hotTemp)) ||
-    (root.cpuTemperature >= 0 && root.cpuTemperature >= Number(root.hotTemp)))
+    (root.cpuTemperature >= 0 && root.cpuTemperature >= Number(root.hotTemp)) ||
+    (root.gpus[0] !== undefined && root.gpus[0].temp !== null && root.gpus[0].temp !== undefined && root.gpus[0].temp >= Number(root.hotTemp)) ||
+    (root.gpus.length > 1 && root.gpus[1].temp !== null && root.gpus[1].temp !== undefined && root.gpus[1].temp >= Number(root.hotTemp)))
 
   property bool popupOpen: false
   // ---------------------------------------------------------------- helpers
@@ -73,6 +76,32 @@ BarWidget {
     return Math.round(n) + "°C"
   }
 
+  function gpuLabel(gpu) {
+    if (!gpu) return "GPU"
+    if (gpu.kind === "intel") return "iGPU"
+    return "GPU"
+  }
+
+  function gpuTextList() {
+    var temps = []
+    for (var i = 0; i < root.gpus.length; i++) {
+      var temp = root.gpus[i].temp
+      temps.push(temp !== null && temp !== undefined ? root.tempC(temp) : "—")
+    }
+    return temps
+  }
+
+  function gpuSensors(gpu) {
+    if (!gpu || !gpu.sensors) return []
+    return gpu.sensors
+  }
+
+  function vramFraction(gpu) {
+    if (!gpu || gpu.vramTotalG === null || gpu.vramTotalG === undefined) return 0
+    if (gpu.vramUsedG === null || gpu.vramUsedG === undefined) return 0
+    return Math.max(0, Math.min(1, gpu.vramUsedG / gpu.vramTotalG))
+  }
+
   function pct(value) {
     if (value === null || value === undefined) return "—"
     var n = Number(value)
@@ -81,21 +110,21 @@ BarWidget {
   }
 
   function barText() {
-    var gpuText = root.gpuTemperature >= 0 ? root.tempC(root.gpuTemperature) : "—"
+    var gpuText = root.gpuPresent ? root.gpuTextList().join("/") : "—"
     var cpuText = root.cpuTemperature >= 0 ? root.tempC(root.cpuTemperature) : "—"
     return "\uEFC5 " + gpuText + "  ·  \uF2DB " + cpuText
   }
 
   function tooltipText() {
     var parts = []
-    if (root.gpuPresent) {
-      var gpuBits = "GPU"
-      if (root.gpuTemperature >= 0) gpuBits += " " + root.tempC(root.gpuTemperature)
-      if (root.gpu && root.gpu.util !== null && root.gpu.util !== undefined)
-        gpuBits += " · util " + root.pct(root.gpu.util)
-      if (root.gpu && root.gpu.vramUsedG !== null && root.gpu.vramTotalG)
-        gpuBits += " · VRAM " + root.gpu.vramUsedG.toFixed(1) + "/" + root.gpu.vramTotalG.toFixed(1) + " GB"
-      parts.push(gpuBits)
+    for (var i = 0; i < root.gpus.length; i++) {
+      var gpu = root.gpus[i]
+      var bits = root.gpuLabel(gpu)
+      if (gpu.temp !== null && gpu.temp !== undefined) bits += " " + root.tempC(gpu.temp)
+      if (gpu.util !== null && gpu.util !== undefined) bits += " · util " + root.pct(gpu.util)
+      if (gpu.vramUsedG !== null && gpu.vramTotalG)
+        bits += " · VRAM " + gpu.vramUsedG.toFixed(1) + "/" + gpu.vramTotalG.toFixed(1) + " GB"
+      parts.push(bits)
     }
     if (root.cpuPresent) {
       var cpuBits = "CPU"
@@ -110,20 +139,9 @@ BarWidget {
     return parts.join("  ·  ") + " — left card · middle refresh"
   }
 
-  function gpuSensors() {
-    if (!root.gpu || !root.gpu.sensors) return []
-    return root.gpu.sensors
-  }
-
   function cpuSensors() {
     if (!root.cpu || !root.cpu.sensors) return []
     return root.cpu.sensors
-  }
-
-  function vramFraction() {
-    if (!root.gpu || root.gpu.vramTotalG === null || root.gpu.vramTotalG === undefined) return 0
-    if (root.gpu.vramUsedG === null || root.gpu.vramUsedG === undefined) return 0
-    return Math.max(0, Math.min(1, root.gpu.vramUsedG / root.gpu.vramTotalG))
   }
 
   function ramFraction() {
@@ -202,151 +220,183 @@ BarWidget {
         }
       }
 
-      // GPU block
-      Column {
-        width: parent.width
-        spacing: Style.space(6)
+      // GPU blocks — one card per detected GPU (dedicated first, then integrated)
+      Repeater {
+        id: gpuRows
+        model: root.gpus
 
-        Row {
+        Column {
+          id: gpuBlock
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Style.space(6)
+          required property var modelData
+          required property int index
 
-          Text {
-            textFormat: Text.PlainText
-            text: "\uEFC5"
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: "GPU"
-            color: Qt.darker(root.foreground, 1.15)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-          }
-          Item { width: Style.space(14) }
-          Text {
-            textFormat: Text.PlainText
-            text: root.gpuTemperature >= 0 ? root.tempC(root.gpuTemperature) : "—"
-            color: root.gpuTemperature >= 0 ? Commons.Color.accent : Qt.darker(root.foreground, 1.4)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
-            font.bold: true
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.gpu && root.gpu.tempLabel ? root.gpu.tempLabel : ""
-            color: Qt.darker(root.foreground, 1.4)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            visible: text !== ""
-          }
-        }
-
-        Row {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Text {
-            textFormat: Text.PlainText
-            text: "UTIL"
-            color: Qt.darker(root.foreground, 1.15)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            width: Style.space(46)
-          }
-          Rectangle {
-            width: parent.width - Style.space(46) - Style.space(56) - Style.space(12)
-            height: Style.space(8)
-            radius: 4
-            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
-
-            Rectangle {
-              readonly property real frac: root.gpu && root.gpu.util !== null && root.gpu.util !== undefined ? Math.max(0, Math.min(1, root.gpu.util / 100)) : 0
-              width: Math.round(parent.width * frac)
-              height: parent.height
-              radius: 4
-              color: frac > 0.9 ? Commons.Color.urgent : Commons.Color.accent
-            }
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.pct(root.gpu ? root.gpu.util : null)
-            color: Commons.Color.accent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            width: Style.space(50)
-          }
-        }
-
-        Row {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Text {
-            textFormat: Text.PlainText
-            text: "VRAM"
-            color: Qt.darker(root.foreground, 1.15)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            width: Style.space(46)
-          }
-          Rectangle {
-            width: parent.width - Style.space(46) - Style.space(80) - Style.space(12)
-            height: Style.space(8)
-            radius: 4
-            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
-
-            Rectangle {
-              readonly property real frac: root.vramFraction()
-              width: Math.round(parent.width * frac)
-              height: parent.height
-              radius: 4
-              color: frac > 0.85 ? Commons.Color.urgent : Commons.Color.accent
-            }
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.gpu && root.gpu.vramUsedG !== null && root.gpu.vramTotalG ? root.gpu.vramUsedG.toFixed(1) + " / " + root.gpu.vramTotalG.toFixed(1) + " G" : "—"
-            color: Qt.darker(root.foreground, 1.4)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            width: Style.space(80)
-          }
-        }
-
-        Repeater {
-          model: root.gpuSensors()
-
-          Rectangle {
-            required property var modelData
-            implicitWidth: chipText.implicitWidth + Style.space(12)
-            implicitHeight: Style.space(22)
-            radius: Style.cornerRadius
-            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.07)
-            border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.22)
-            border.width: 1
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
 
             Text {
-              id: chipText
               textFormat: Text.PlainText
-              anchors.centerIn: parent
-              text: modelData.label + " " + Math.round(modelData.value) + "°C"
+              text: "\uEFC5"
               color: root.foreground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Style.font.body
             }
+            Text {
+              textFormat: Text.PlainText
+              text: root.gpuLabel(gpuBlock.modelData)
+              color: Qt.darker(root.foreground, 1.15)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+            Item { width: Style.space(14) }
+            Text {
+              textFormat: Text.PlainText
+              text: gpuBlock.modelData.temp !== null && gpuBlock.modelData.temp !== undefined ? root.tempC(gpuBlock.modelData.temp) : "—"
+              color: gpuBlock.modelData.temp !== null && gpuBlock.modelData.temp !== undefined ? Commons.Color.accent : Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.heading
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: gpuBlock.modelData.tempLabel ? gpuBlock.modelData.tempLabel : ""
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              visible: text !== ""
+            }
+          }
+
+          Text {
+            visible: gpuBlock.modelData.name && gpuBlock.modelData.name !== ""
+            width: parent.width
+            elide: Text.ElideRight
+            text: gpuBlock.modelData.name
+            color: Qt.darker(root.foreground, 1.25)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          Row {
+            visible: gpuBlock.modelData.util !== null && gpuBlock.modelData.util !== undefined
+            width: parent.width
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "UTIL"
+              color: Qt.darker(root.foreground, 1.15)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              width: Style.space(46)
+            }
+            Rectangle {
+              width: parent.width - Style.space(46) - Style.space(56) - Style.space(12)
+              height: Style.space(8)
+              radius: 4
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
+
+              Rectangle {
+                readonly property real frac: gpuBlock.modelData.util !== null && gpuBlock.modelData.util !== undefined ? Math.max(0, Math.min(1, gpuBlock.modelData.util / 100)) : 0
+                width: Math.round(parent.width * frac)
+                height: parent.height
+                radius: 4
+                color: frac > 0.9 ? Commons.Color.urgent : Commons.Color.accent
+              }
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.pct(gpuBlock.modelData.util)
+              color: Commons.Color.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              width: Style.space(50)
+            }
+          }
+
+          Row {
+            visible: gpuBlock.modelData.vramTotalG !== null && gpuBlock.modelData.vramTotalG !== undefined
+            width: parent.width
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "VRAM"
+              color: Qt.darker(root.foreground, 1.15)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              width: Style.space(46)
+            }
+            Rectangle {
+              width: parent.width - Style.space(46) - Style.space(80) - Style.space(12)
+              height: Style.space(8)
+              radius: 4
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
+
+              Rectangle {
+                readonly property real frac: root.vramFraction(gpuBlock.modelData)
+                width: Math.round(parent.width * frac)
+                height: parent.height
+                radius: 4
+                color: frac > 0.85 ? Commons.Color.urgent : Commons.Color.accent
+              }
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: gpuBlock.modelData.vramUsedG !== null && gpuBlock.modelData.vramTotalG ? gpuBlock.modelData.vramUsedG.toFixed(1) + " / " + gpuBlock.modelData.vramTotalG.toFixed(1) + " G" : "—"
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              width: Style.space(80)
+            }
+          }
+
+          Repeater {
+            model: root.gpuSensors(gpuBlock.modelData)
+
+            Rectangle {
+              required property var modelData
+              implicitWidth: chipText.implicitWidth + Style.space(12)
+              implicitHeight: Style.space(22)
+              radius: Style.cornerRadius
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.07)
+              border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.22)
+              border.width: 1
+
+              Text {
+                id: chipText
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: modelData.label + " " + Math.round(modelData.value) + "°C"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+
+          Rectangle {
+            visible: gpuBlock.index < root.gpus.length - 1
+            height: 1
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
+          }
+
+          Item {
+            visible: gpuBlock.index < root.gpus.length - 1
+            height: Style.space(10)
           }
         }
       }
 
       Rectangle {
         height: 1
+        visible: root.gpus.length > 0
         color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
       }
 
@@ -454,11 +504,6 @@ BarWidget {
             }
           }
         }
-      }
-
-      Rectangle {
-        height: 1
-        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
       }
 
       // RAM block

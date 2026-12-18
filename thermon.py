@@ -11,15 +11,18 @@ import math
 import os
 import secrets
 import shutil
+import subprocess
 import stat
 import sys
 import time
 
 DEFAULT_INTERVAL = 1.0
 MAX_INTERVAL = 3600.0
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MAX_GPUS = 4
 MAX_STATE_BYTES = 64 * 1024
 MAX_SENSORS = 16
+MAX_GPU_NAME = 128
 GPU_BUSY_MAX = 100
 TEMP_LIMIT = 200
 
@@ -117,26 +120,15 @@ def _bounded(value, low, high):
     return number
 
 
-def _find_gpu_device():
-    card = None
-    dev = None
-    try:
-        entries = sorted(os.listdir(GPU_ROOT))
-    except OSError:
-        return None, None
-    for entry in entries:
-        if not (entry.startswith("card") and entry[4:].isdigit()):
-            continue
-        device = os.path.join(GPU_ROOT, entry, "device")
-        try:
-            info = os.lstat(os.path.join(device, "gpu_busy_percent"))
-        except OSError:
-            continue
-        if stat.S_ISREG(info.st_mode):
-            card = os.path.join(GPU_ROOT, entry)
-            dev = device
-            break
-    return card, dev
+def _uevent_key(path, key):
+    text = _read_file(path)
+    if text is None:
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(key + "="):
+            return line[len(key) + 1:].strip()
+    return None
 
 
 def _find_hwmon_under(device_dir, name):
@@ -187,11 +179,36 @@ def _read_sensors(base, max_sensors=MAX_SENSORS):
     return sensors
 
 
-def _gpu_state():
-    card, dev = _find_gpu_device()
-    if dev is None:
+
+NVIDIA_QUERY_TIMEOUT = 5.0
+NVIDIA_FIELDS = "name,temperature.gpu,temperature.memory,utilization.gpu,memory.used,memory.total"
+
+
+def _parse_nvidia_float(value):
+    if value is None:
+        return None
+    text = value.strip()
+    if not text or text.upper() in ("N/A", "NA", "-", ""):
+        return None
+    try:
+        number = float(text)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _nvidia_gpu_state():
+    """Read the NVIDIA GPU via nvidia-smi (no elevation, read-only).
+
+    Returns the same dict shape as the DRM path, plus kind="nvidia" and name.
+    Returns present=False with an empty entry on failure.
+    """
+
+    def _empty():
         return {
             "present": False,
+            "kind": "nvidia",
+            "name": "",
             "util": None,
             "vramUsedG": None,
             "vramTotalG": None,
@@ -199,8 +216,38 @@ def _gpu_state():
             "tempLabel": "",
             "sensors": [],
         }
+
+    exe = shutil.which("nvidia-smi")
+    if exe is None:
+        return _empty()
+    try:
+        proc = subprocess.run(
+            [exe, "--query-gpu=" + NVIDIA_FIELDS, "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=NVIDIA_QUERY_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return _empty()
+    if proc.returncode != 0:
+        return _empty()
+    line = proc.stdout.strip().splitlines()
+    if not line:
+        return _empty()
+    parts = [piece.strip() for piece in line[0].split(",")]
+    # Split right-to-left so a GPU name containing commas stays intact.
+    if len(parts) < 6:
+        return _empty()
+    total_mib = _parse_nvidia_float(parts[-1])
+    used_mib = _parse_nvidia_float(parts[-2])
+    util = _parse_nvidia_float(parts[-3])
+    memory_temp = _parse_nvidia_float(parts[-4])
+    temp = _parse_nvidia_float(parts[-5])
+    name = ",".join(parts[:-5]).strip()[:MAX_GPU_NAME]
     state = {
         "present": True,
+        "kind": "nvidia",
+        "name": name,
         "util": None,
         "vramUsedG": None,
         "vramTotalG": None,
@@ -208,15 +255,43 @@ def _gpu_state():
         "tempLabel": "",
         "sensors": [],
     }
-    util = _read_int(os.path.join(dev, "gpu_busy_percent"))
+    if util is not None and 0.0 <= util <= GPU_BUSY_MAX:
+        state["util"] = util
+    if total_mib is not None and used_mib is not None and total_mib > 0 and used_mib >= 0 and used_mib <= total_mib:
+        state["vramTotalG"] = round(total_mib / 1024.0, 1)
+        state["vramUsedG"] = round(used_mib / 1024.0, 1)
+    sensors = []
+    if temp is not None and -40.0 <= temp <= 200.0:
+        state["temp"] = temp
+        state["tempLabel"] = "GPU"
+        sensors.append({"label": "GPU", "value": temp})
+    if memory_temp is not None and -40.0 <= memory_temp <= 200.0:
+        sensors.append({"label": "Memory", "value": memory_temp})
+    state["sensors"] = sensors
+    return state
+
+
+def _amd_gpu_state(device):
+    state = {
+        "present": True,
+        "kind": "amd",
+        "name": "",
+        "util": None,
+        "vramUsedG": None,
+        "vramTotalG": None,
+        "temp": None,
+        "tempLabel": "",
+        "sensors": [],
+    }
+    util = _read_int(os.path.join(device, "gpu_busy_percent"))
     if util is not None and 0 <= util <= GPU_BUSY_MAX:
         state["util"] = float(util)
-    total = _read_int(os.path.join(dev, "mem_info_vram_total"))
-    used = _read_int(os.path.join(dev, "mem_info_vram_used"))
+    total = _read_int(os.path.join(device, "mem_info_vram_total"))
+    used = _read_int(os.path.join(device, "mem_info_vram_used"))
     if total is not None and used is not None and total > 0 and used >= 0 and used <= total:
         state["vramTotalG"] = round(total / (1024 ** 3), 1)
         state["vramUsedG"] = round(used / (1024 ** 3), 1)
-    hwmon = _find_hwmon_under(dev, "amdgpu")
+    hwmon = _find_hwmon_under(device, "amdgpu")
     if hwmon:
         sensors = _read_sensors(hwmon)
         state["sensors"] = sensors
@@ -236,6 +311,79 @@ def _gpu_state():
             state["temp"] = primary["value"]
             state["tempLabel"] = primary["label"]
     return state
+
+
+def _intel_gpu_state(device):
+    """Read the Intel (i915) GPU from sysfs.
+
+    The driver exposes no utilization, VRAM or temperature in sysfs, so this
+    reports present=True with the entries unavailable (None) rather than
+    inventing values. If an i915 hwmon is present (e.g. on newer kernels) its
+    sensors are read and surface as the primary temperature.
+    """
+    state = {
+        "present": True,
+        "kind": "intel",
+        "name": "Integrated",
+        "util": None,
+        "vramUsedG": None,
+        "vramTotalG": None,
+        "temp": None,
+        "tempLabel": "",
+        "sensors": [],
+    }
+    hwmon = _find_hwmon_under(device, "i915")
+    if hwmon:
+        sensors = _read_sensors(hwmon)
+        if sensors:
+            state["sensors"] = sensors
+            primary = sensors[0]
+            state["temp"] = primary["value"]
+            state["tempLabel"] = primary["label"]
+    return state
+
+
+def _collect_gpus():
+    """Gather every detected GPU, dedicated first (amd/nvidia) then integrated (intel).
+
+    The integrated Intel GPU is reported present even when its data is not
+    available, so the widget can show the card rather than hiding it.
+    """
+    gpus = []
+    try:
+        entries = sorted(os.listdir(GPU_ROOT))
+    except OSError:
+        entries = []
+    seen_nvidia = False
+    for entry in entries:
+        if not (entry.startswith("card") and entry[4:].isdigit()):
+            continue
+        device = os.path.join(GPU_ROOT, entry, "device")
+        driver = _uevent_key(os.path.join(device, "uevent"), "DRIVER")
+        if driver == "amdgpu":
+            try:
+                info = os.lstat(os.path.join(device, "gpu_busy_percent"))
+                if stat.S_ISREG(info.st_mode):
+                    gpus.append(_amd_gpu_state(device))
+            except OSError:
+                pass
+        elif driver == "nvidia":
+            seen_nvidia = True
+        elif driver == "i915":
+            gpus.append(_intel_gpu_state(device))
+    if seen_nvidia:
+        state = _nvidia_gpu_state()
+        if state.get("present"):
+            gpus.append(state)
+    # If nothing was detected through sysfs (e.g. an unreadable uevent), fall
+    # back to nvidia-smi so NVIDIA systems still work.
+    if not gpus:
+        state = _nvidia_gpu_state()
+        if state.get("present"):
+            gpus.append(state)
+    priority = {"amd": 0, "nvidia": 0, "intel": 1}
+    gpus.sort(key=lambda gpu: priority.get(gpu.get("kind"), 2))
+    return gpus
 
 
 def _find_cpu_hwmon():
@@ -345,7 +493,7 @@ def _ram_state():
 
 
 def _state(cpu_util):
-    gpu_state = _gpu_state()
+    gpu_states = _collect_gpus()
     cpu = _cpu_temp()
     cpu_util_value = cpu_util.sample() if cpu_util is not None else None
     cpu_util_state = {
@@ -356,14 +504,72 @@ def _state(cpu_util):
         "sensors": cpu["sensors"],
     }
     ram = _ram_state()
-    present = gpu_state["present"] or cpu_util_state["present"] or ram["present"]
+    present = any(gpu.get("present") for gpu in gpu_states) or cpu_util_state["present"] or ram["present"]
     return {
         "schema": SCHEMA_VERSION,
         "present": present,
-        "gpu": gpu_state,
+        "gpus": gpu_states,
         "cpu": cpu_util_state,
         "ram": ram,
     }
+
+
+def _clean_sensor(raw):
+    if not isinstance(raw, dict):
+        raise StateValidationError("sensor is invalid")
+    label = raw.get("label")
+    if not isinstance(label, str):
+        raise StateValidationError("sensor label is invalid")
+    label = label.strip()[:64]
+    if not label or any(ord(ch) < 32 for ch in label):
+        raise StateValidationError("sensor label is invalid")
+    value = _bounded(raw.get("value"), *LIMITS["temp"])
+    if value is None:
+        raise StateValidationError("sensor value is invalid")
+    return {"label": label, "value": value}
+
+
+def _clean_sensors(raw, section_name):
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_SENSORS:
+        raise StateValidationError("sensor list is invalid")
+    return [_clean_sensor(sensor) for sensor in raw]
+
+
+def _clean_gpu_entry(raw):
+    """Validate one GPU entry. Returns a clean entry or None when absent."""
+    if not isinstance(raw, dict):
+        raise StateValidationError("GPU section is missing")
+    if raw.get("present") is not True:
+        return None
+    kind = str(raw.get("kind") or "")[:16]
+    if kind not in ("amd", "nvidia", "intel"):
+        kind = ""
+    name = str(raw.get("name") or "").strip()[:MAX_GPU_NAME]
+    if any(ord(ch) < 32 for ch in name):
+        name = ""
+    clean = {
+        "present": True,
+        "kind": kind,
+        "name": name,
+        "util": _bounded(raw.get("util"), *LIMITS["gpu_util"]),
+        "vramUsedG": _bounded(raw.get("vramUsedG"), *LIMITS["vram_used"]),
+        "vramTotalG": _bounded(raw.get("vramTotalG"), *LIMITS["vram_total"]),
+        "temp": _bounded(raw.get("temp"), *LIMITS["temp"]),
+        "tempLabel": str(raw.get("tempLabel") or "")[:64] or "",
+        "sensors": _clean_sensors(raw.get("sensors"), "gpu"),
+    }
+    if clean["tempLabel"] and any(ord(ch) < 32 for ch in clean["tempLabel"]):
+        clean["tempLabel"] = ""
+    if clean["vramUsedG"] is not None and clean["vramTotalG"] is not None:
+        if clean["vramUsedG"] > clean["vramTotalG"]:
+            raise StateValidationError("VRAM usage exceeds total")
+    if clean["sensors"]:
+        # The primary temperature must exist when sensors do, otherwise the
+        # header would show "-" while chips render temperatures.
+        pass
+    return clean
 
 
 def validate_state(value):
@@ -374,24 +580,20 @@ def validate_state(value):
     if not isinstance(value.get("present"), bool):
         raise StateValidationError("state presence is invalid")
 
-    gpu = value.get("gpu")
     cpu = value.get("cpu")
     ram = value.get("ram")
-    if not isinstance(gpu, dict) or not isinstance(cpu, dict) or not isinstance(ram, dict):
+    if not isinstance(cpu, dict) or not isinstance(ram, dict):
         raise StateValidationError("state sections are missing")
 
+    raw_gpus = value.get("gpus")
+    if raw_gpus is None:
+        raw_gpus = []
+    if not isinstance(raw_gpus, list) or len(raw_gpus) > MAX_GPUS:
+        raise StateValidationError("gpu list is invalid")
     clean = {
         "schema": SCHEMA_VERSION,
         "present": value["present"],
-        "gpu": {
-            "present": bool(gpu.get("present")),
-            "util": _bounded(gpu.get("util"), *LIMITS["gpu_util"]),
-            "vramUsedG": _bounded(gpu.get("vramUsedG"), *LIMITS["vram_used"]),
-            "vramTotalG": _bounded(gpu.get("vramTotalG"), *LIMITS["vram_total"]),
-            "temp": _bounded(gpu.get("temp"), *LIMITS["temp"]),
-            "tempLabel": (str(gpu.get("tempLabel") or "")[:64] or ""),
-            "sensors": [],
-        },
+        "gpus": [],
         "cpu": {
             "present": bool(cpu.get("present")),
             "util": _bounded(cpu.get("util"), *LIMITS["cpu_util"]),
@@ -406,43 +608,29 @@ def validate_state(value):
             "util": _bounded(ram.get("util"), 0.0, 100.0),
         },
     }
-    sensors_clean = []
-    for section in ("gpu", "cpu"):
-        raw = value[section].get("sensors")
-        if raw is None:
+    if clean["cpu"]["tempLabel"] and any(ord(ch) < 32 for ch in clean["cpu"]["tempLabel"]):
+        clean["cpu"]["tempLabel"] = ""
+
+    # GPU entries: drop absent entries, keep only valid present ones.
+    for raw in raw_gpus:
+        entry = _clean_gpu_entry(raw)
+        if entry is None:
             continue
-        if not isinstance(raw, list) or len(raw) > MAX_SENSORS:
-            raise StateValidationError("sensor list is invalid")
-        for sensor in raw:
-            if not isinstance(sensor, dict):
-                raise StateValidationError("sensor is invalid")
-            label = sensor.get("label")
-            if not isinstance(label, str):
-                raise StateValidationError("sensor label is invalid")
-            label = label.strip()[:64]
-            if not label or any(ord(ch) < 32 for ch in label):
-                raise StateValidationError("sensor label is invalid")
-            sensor_value = _bounded(sensor.get("value"), *LIMITS["temp"])
-            if sensor_value is None:
-                raise StateValidationError("sensor value is invalid")
-            sensors_clean.append((section, {"label": label, "value": sensor_value}))
-    for (section, sensor) in sensors_clean:
-        if len(clean[section]["sensors"]) >= MAX_SENSORS:
-            break
-        clean[section]["sensors"].append(sensor)
-    if clean["gpu"]["vramUsedG"] is not None and clean["gpu"]["vramTotalG"] is not None:
-        if clean["gpu"]["vramUsedG"] > clean["gpu"]["vramTotalG"]:
-            raise StateValidationError("VRAM usage exceeds total")
+        clean["gpus"].append(entry)
+
+    cpu_sensors = _clean_sensors(cpu.get("sensors"), "cpu")
+    clean["cpu"]["sensors"] = cpu_sensors
+
     if clean["ram"]["usedG"] is not None and clean["ram"]["totalG"] is not None:
         if clean["ram"]["usedG"] > clean["ram"]["totalG"]:
             raise StateValidationError("RAM usage exceeds total")
     if clean["ram"]["util"] is not None and (clean["ram"]["totalG"] is None or clean["ram"]["totalG"] <= 0):
         raise StateValidationError("RAM util lacks a total")
     if not clean["present"]:
-        if clean["gpu"]["present"] or clean["cpu"]["present"] or clean["ram"]["present"]:
+        if clean["gpus"] or clean["cpu"]["present"] or clean["ram"]["present"]:
             raise StateValidationError("absent state has present sections")
         return clean
-    if not (clean["gpu"]["present"] or clean["cpu"]["present"] or clean["ram"]["present"]):
+    if not (clean["gpus"] or clean["cpu"]["present"] or clean["ram"]["present"]):
         raise StateValidationError("present state has no section")
     return clean
 

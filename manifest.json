@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "davidjm.thermals",
   "name": "Thermals",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "David JM",
   "license": "MIT",
   "description": "Live view of GPU and CPU temperatures for the Omarchy bar, with a popup card showing utilizations and VRAM/RAM usage.",
@@ -31,7 +31,15 @@
         "key": "hotTemp",
         "type": "enum",
         "label": "Hot temperature",
-        "options": ["75", "80", "85", "90", "95", "100", "105"],
+        "options": [
+          "75",
+          "80",
+          "85",
+          "90",
+          "95",
+          "100",
+          "105"
+        ],
         "defaultValue": "90",
         "description": "Turn the indicators red at/above this temperature (°C)."
       }

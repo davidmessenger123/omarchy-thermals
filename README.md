@@ -10,9 +10,17 @@ monitor's bar. Left-click opens the card; middle-click re-reads now.
 
 ## What it shows
 
-- **GPU** (via DRM sysfs, `/sys/class/drm`): utilisation (`gpu_busy_percent`), VRAM
-  used/total (`mem_info_vram_used` / `mem_info_vram_total`), junction/edge/memory
-  temperatures from the AMDGPU hwmon symlink (temp labels like `edge`, `junction`, `mem`)
+- **GPU**: one card per detected DRM device under `/sys/class/drm`. On AMD-style
+  DRM devices (`DRIVER=amdgpu`), utilisation (`gpu_busy_percent`), VRAM used/total
+  (`mem_info_vram_used` / `mem_info_vram_total`), and junction/edge/memory
+  temperatures from the AMDGPU hwmon symlink. On NVIDIA devices (`DRIVER=nvidia`),
+  the same values come from `nvidia-smi`: `utilization.gpu`, `memory.used` /
+  `memory.total`, and `temperature.gpu` (plus `temperature.memory` when the GPU
+  reports it). On Intel (i915) devices, the GPU card is present but shows `—` for
+  utilisation, VRAM and temperature (i915 exposes none), plus any hwmon sensors
+  it does advertise. When both a dedicated GPU and an i915 integrated GPU are
+  detected, the bar shows both temps (dedicated first) and the popup card renders
+  both cards; otherwise each card is rendered only when its GPU is detected.
 - **CPU** (via `/sys/class/hwmon`, `k10temp`/`coretemp`/`zenpower`): temperature and
   per-core sensor labels, plus whole-system utilisation from `/proc/stat`
 - **RAM** (via `/proc/meminfo`): total/used GiB and utilisation
@@ -25,8 +33,10 @@ validated against plausibility bounds before they reach the bar.
 - [Omarchy](https://github.com/omarchy/omarchy) shell (current stable)
 - `python3` on `PATH`
 - No elevation: everything is read-only sysfs/`/proc` access. No network access.
-- Anything GPU-specific is optional — on machines with no DRM GPU with
-  `gpu_busy_percent`, the GPU sections render as "not detected".
+- Anything GPU-specific is optional — on machines with no GPU device at all (or
+  none responding), the GPU cards render as "not detected".
+  On NVIDIA machines the plugin uses `nvidia-smi`; on AMD and i915 machines it
+  reads `/sys/class/drm` directly.
 - English UI only at this time; strings are hardcoded in the widget.
 
 ## Install
@@ -135,7 +145,7 @@ automatically.
 ## How it works
 
 - `Service.qml` owns `thermon.py` as a `Process` (restart after ~3s if it exits),
-  polls/watches the state file, parses and validates it (schema v1, finite numbers,
+  polls/watches the state file, parses and validates it (schema v2, finite numbers,
   plausibility bounds), and exposes `state` to the bar widgets.
 - `thermon.py` reads sysfs/`/proc`, validates everything against bounds, writes a
   private `0600` state file atomically (temp + `rename`), and never executes or

@@ -112,45 +112,50 @@ Item {
     if (!value || typeof value !== "object" || Array.isArray(value)) return
     if (!Object.prototype.hasOwnProperty.call(value, "schema") ||
         !Object.prototype.hasOwnProperty.call(value, "present") ||
-        !Object.prototype.hasOwnProperty.call(value, "gpu") ||
+        !Object.prototype.hasOwnProperty.call(value, "gpus") ||
         !Object.prototype.hasOwnProperty.call(value, "cpu") ||
         !Object.prototype.hasOwnProperty.call(value, "ram")) return
-    if (value.schema !== 1 || typeof value.present !== "boolean") return
+    if (value.schema !== 2 || typeof value.present !== "boolean") return
 
-    var gpu = value.gpu
+    if (!Array.isArray(value.gpus) || value.gpus.length > 4) return
+
     var cpu = value.cpu
     var ram = value.ram
-
-    if (!gpu || typeof gpu !== "object" || Array.isArray(gpu)) return
     if (!cpu || typeof cpu !== "object" || Array.isArray(cpu)) return
     if (!ram || typeof ram !== "object" || Array.isArray(ram)) return
 
     var clean = {
-      schema: 1,
+      schema: 2,
       present: value.present,
-      gpu: null,
+      gpus: [],
       cpu: null,
       ram: null
     }
 
-    // GPU section: util (0-100), VRAM GiB (non-negative, <=1024), temp (-40..200).
-    var gpuSensors = sensorsOrEmpty(gpu.sensors)
-    if (gpu.present === true && gpuSensors === null) return
-    if (gpu.present === true) {
+    // GPU entries: dedicated first (amd/nvidia), then integrated (intel).
+    for (var i = 0; i < value.gpus.length; i++) {
+      var gpu = value.gpus[i]
+      if (!gpu || typeof gpu !== "object" || Array.isArray(gpu)) continue
+      if (gpu.present !== true) continue
+      var kind = (typeof gpu.kind === "string" && (gpu.kind === "amd" || gpu.kind === "nvidia" || gpu.kind === "intel"))
+        ? gpu.kind : ""
+      var name = stringOrEmpty(gpu.name, 128)
+      var gpuSensors = sensorsOrEmpty(gpu.sensors)
+      if (gpuSensors === null) return
       var vramTotal = numberOrNull(gpu.vramTotalG, 0, 1024)
       var vramUsed = numberOrNull(gpu.vramUsedG, 0, 1024)
       if (vramTotal !== null && vramUsed !== null && vramUsed > vramTotal) return
-      clean.gpu = {
+      clean.gpus.push({
         present: true,
+        kind: kind,
+        name: name,
         util: numberOrNull(gpu.util, 0, 100),
         vramUsedG: vramUsed,
         vramTotalG: vramTotal,
         temp: numberOrNull(gpu.temp, -40, 200),
         tempLabel: stringOrEmpty(gpu.tempLabel, 64),
-        sensors: gpuSensors || []
-      }
-    } else {
-      clean.gpu = { present: false, util: null, vramUsedG: null, vramTotalG: null, temp: null, tempLabel: "", sensors: [] }
+        sensors: gpuSensors
+      })
     }
 
     // CPU section: util (0-100), temp (-40..200).
@@ -181,13 +186,13 @@ Item {
     }
 
     if (!value.present) {
-      if (clean.gpu.present || clean.cpu.present || clean.ram.present) return
-      if (clean.gpu.sensors.length !== 0 || clean.cpu.sensors.length !== 0) return
+      if (clean.gpus.length !== 0 || clean.cpu.present || clean.ram.present) return
+      if (clean.cpu.sensors.length !== 0) return
       clean.present = false
       root.state = clean
       return
     }
-    if (!(clean.gpu.present || clean.cpu.present || clean.ram.present)) return
+    if (clean.gpus.length === 0 && !clean.cpu.present && !clean.ram.present) return
     clean.present = true
     root.state = clean
   }
