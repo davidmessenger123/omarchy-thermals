@@ -12,51 +12,135 @@ monitor's bar. Left-click opens the card; middle-click re-reads now.
 
 - **GPU** (via DRM sysfs, `/sys/class/drm`): utilisation (`gpu_busy_percent`), VRAM
   used/total (`mem_info_vram_used` / `mem_info_vram_total`), junction/edge/memory
-  temperatures from the AMDGPU-hwmon symlink (temp labels like `edge`, `junction`, `mem`)
+  temperatures from the AMDGPU hwmon symlink (temp labels like `edge`, `junction`, `mem`)
 - **CPU** (via `/sys/class/hwmon`, `k10temp`/`coretemp`/`zenpower`): temperature and
   per-core sensor labels, plus whole-system utilisation from `/proc/stat`
 - **RAM** (via `/proc/meminfo`): total/used GiB and utilisation
 
-GPU values need a DRM device with a `gpu_busy_percent` sysfs file (e.g. AMD GPU);
-CPU temperatures need a hwmon driver for the CPU it runs on. Anything missing
-renders as `—` / `not detected` rather than failing.
-
-## Safety and privacy
-
-- Read-only, unprivileged — no elevation, no network access.
-- The state file lives in `$XDG_RUNTIME_DIR/davidjm.thermals/state.json`, private
-  (`0600`), atomically replaced; `thermon.py` validates every value against
-  plausibility bounds before writing it.
-- All state is validated twice: in `thermon.py` (writer) and again in the service
-  (reader) before anything reaches the bar. Nothing downloaded is ever executed.
+Anything missing renders as `—` / `not detected` rather than failing. Values are
+validated against plausibility bounds before they reach the bar.
 
 ## Requirements
 
-- [Omarchy](https://github.com/omarchy/omarchy) shell
-- `python3`
+- [Omarchy](https://github.com/omarchy/omarchy) shell (current stable)
+- `python3` on `PATH`
+- No elevation: everything is read-only sysfs/`/proc` access. No network access.
+- Anything GPU-specific is optional — on machines with no DRM GPU with
+  `gpu_busy_percent`, the GPU sections render as "not detected".
+- English UI only at this time; strings are hardcoded in the widget.
 
 ## Install
 
+### From GitHub (recommended)
+
+Omarchy can install a plugin straight from git:
+
 ```bash
-mkdir -p ~/.config/omarchy/plugins
+omarchy plugin add https://github.com/davidmessenger123/omarchy-thermals.git --enable
+```
+
+`--enable` also puts the widget on the bar. To place it yourself instead, omit
+`--enable` and run `omarchy bar put davidjm.thermals --section right`.
+The plugin is discovered from `~/.config/omarchy/plugins/davidjm.thermals/` and
+stays live after reload.
+
+Verify it landed:
+
+```bash
+omarchy plugin list | grep davidjm.thermals
+```
+
+### Manual install (offline / from a local copy)
+
+```bash
+# from the repo root (or after cloning it):
 cp -r . ~/.config/omarchy/plugins/davidjm.thermals
 ```
 
-Then put the widget on the bar (for example, on the right section):
+Keep the folder name exactly `davidjm.thermals` — Omarchy keys everything off the
+`id` in `manifest.json`. Then either re-run:
+
+```bash
+omarchy plugin enable davidjm.thermals --section right
+```
+
+or put the widget on the bar directly:
 
 ```bash
 omarchy bar put davidjm.thermals --section right
 ```
 
-Saving any file under the plugin folder reloads it. Setting `hotTemp` in the bar
-settings turns the indicators red at/above the chosen temperature (default 90 °C).
+and/or reload the shell if the widget doesn't appear:
 
-## Verify
+```bash
+omarchy-shell shell reloadPlugins
+```
+
+### Verify it works
 
 ```bash
 omarchy plugin validate ~/.config/omarchy/plugins/davidjm.thermals
+```
+
+and open the widget in the bar: if it shows temperatures (not `—`), the pipeline
+is live. The widget's middle-click forces a re-read. For a static look and any QML
+errors, render it offline:
+
+```bash
 omarchy agent look plugin ~/.config/omarchy/plugins/davidjm.thermals
 ```
+
+The writer writes to `$XDG_RUNTIME_DIR/davidjm.thermals/state.json` (private,
+rewritten every second). If the bar shows nothing, that file is where to look —
+`thermon.py` restarts automatically.
+
+## Configure
+
+- **Hot threshold**: the indicators turn red at/above `hotTemp` °C. The widget
+  exposes this per bar entry and via the bar settings UI; from the CLI:
+
+  ```bash
+  omarchy bar set davidjm.thermals hotTemp 85
+  ```
+
+  (options: 75, 80, 85, 90, 95, 100, 105 — default 90)
+
+- **Position**: move it with `omarchy bar move davidjm.thermals --section left`
+  (or via the bar editor).
+
+## Update
+
+Git-managed installs (via `omarchy plugin add`) update with:
+
+```bash
+omarchy plugin update davidjm.thermals --yes
+```
+
+Manual installs: re-copy the files (or `git pull` in the clone and copy) and reload:
+
+```bash
+omarchy-shell shell reloadPlugins
+```
+
+## Remove
+
+```bash
+omarchy plugin remove davidjm.thermals --yes
+```
+
+the state file at `$XDG_RUNTIME_DIR/davidjm.thermals/` is rewritten every second
+while installed; deleting the plugin folder is enough — it is not cleaned up
+automatically.
+
+## How it works
+
+- `Service.qml` owns `thermon.py` as a `Process` (restart after ~3s if it exits),
+  polls/watches the state file, parses and validates it (schema v1, finite numbers,
+  plausibility bounds), and exposes `state` to the bar widgets.
+- `thermon.py` reads sysfs/`/proc`, validates everything against bounds, writes a
+  private `0600` state file atomically (temp + `rename`), and never executes or
+  downloads anything.
+- `BarWidget.qml` is one widget per monitor; it only renders `state`.
 
 ## Files
 
